@@ -154,6 +154,13 @@
 			<xs:enumeration value="Points"/>
 		</xs:restriction>
 	</xs:simpleType>
+	<xs:simpleType name="DataCompositionSettingsFormItemsGroupVariant">
+		<xs:restriction base="xs:string">
+			<xs:enumeration value="Auto"/>
+			<xs:enumeration value="ByRows"/>
+			<xs:enumeration value="ByColumns"/>
+		</xs:restriction>
+	</xs:simpleType>
 	<xs:simpleType name="DataCompositionSettingsItemState">
 		<xs:restriction base="xs:string">
 			<xs:enumeration value="Enabled"/>
