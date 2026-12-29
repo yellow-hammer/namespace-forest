@@ -91,7 +91,7 @@ jobs:
           VERSIONS=$(tr '\n' ' ' < /tmp/new-versions.txt)
           echo "Новые версии: $VERSIONS"
           echo "versions=$VERSIONS" >> "$GITHUB_OUTPUT"
-          echo "count=$(echo $VERSIONS | wc -w)" >> "$GITHUB_OUTPUT"
+          echo "count=$(wc -w <<< "$VERSIONS")" >> "$GITHUB_OUTPUT"
 
       - name: Пропустить если нет новых версий
         if: steps.versions.outputs.count == '0'
@@ -99,15 +99,21 @@ jobs:
 
       - name: Установить зависимости 1С:Предприятие
         if: steps.versions.outputs.count != '0'
+        working-directory: ${{ runner.temp }}
         run: |
+          if ! curl -fsSL --retry 3 -m 60 --proto '=https' -o libenchant.deb \
+            https://archive.ubuntu.com/ubuntu/pool/universe/e/enchant/libenchant1c2a_1.6.0-11.3build1_amd64.deb; then
+            echo "::error::Не удалось скачать libenchant1c2a с archive.ubuntu.com"
+            exit 1
+          fi
+          if ! echo '61fcfff6f79c871350b1c2f674bdf6f1cc19e9e808687f7abb005cdfc19264a6  libenchant.deb' | sha256sum -c -; then
+            echo "::error::Не совпала контрольная сумма SHA-256 пакета libenchant1c2a"
+            exit 1
+          fi
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            fontconfig libgsf-1-114 libglib2.0-0 libodbc1 libwebkit2gtk-4.0-37 \
+            ./libenchant.deb fontconfig libgsf-1-114 libglib2.0-0 libodbc1 libwebkit2gtk-4.0-37 \
             xvfb unzip curl
-          LE_BASE=http://archive.ubuntu.com/ubuntu/pool/universe/e/enchant/
-          LE_FILE=$(curl -s "$LE_BASE" | grep -oE 'libenchant1c2a_[^"]*_amd64\.deb' | head -1)
-          curl -sL "$LE_BASE$LE_FILE" -o /tmp/libenchant.deb
-          sudo apt-get install -y /tmp/libenchant.deb
 
       - name: Обработать версии платформы
         if: steps.versions.outputs.count != '0'
@@ -128,7 +134,7 @@ jobs:
             OUTPUT_DIR=$(mktemp -d); chmod 777 "$OUTPUT_DIR"
             DISTR_DIR=$(mktemp -d);  chmod 777 "$DISTR_DIR"
 
-            ESCAPED_VERSION=$(echo "$PLATFORM_VERSION" | sed 's/\./\\./g')
+            ESCAPED_VERSION=${PLATFORM_VERSION//./\\.}
             # Фильтры yard - регулярные выражения, поэтому точка экранируется:
             # без этого 8.3 совпадает с любым символом на месте точки.
             APP_MAJOR=$(echo "$PLATFORM_VERSION" | cut -d. -f1,2 | sed 's/\./\\./g')
@@ -171,14 +177,14 @@ jobs:
                 echo "Набор компонентов [$COMPONENTS] отклонён, пробую следующий…"
               done
             else
-              DEBS=$(find "$DISTR_DIR" -name '*.deb' | sort)
-              if [ -z "$DEBS" ]; then
+              mapfile -t DEBS < <(find "$DISTR_DIR" -name '*.deb' | sort)
+              if [ "${#DEBS[@]}" -eq 0 ]; then
                 fail "ни .run, ни .deb не найдены"
                 find "$DISTR_DIR" -type f | sed "s#$DISTR_DIR/##"
                 rm -rf "$OUTPUT_DIR" "$DISTR_DIR"; continue
               fi
-              echo "Установка через .deb ($(echo "$DEBS" | wc -l) пакетов)"
-              timeout 600 sudo dpkg -i $DEBS > /tmp/install.log 2>&1 \
+              echo "Установка через .deb (${#DEBS[@]} пакетов)"
+              timeout 600 sudo dpkg -i "${DEBS[@]}" > /tmp/install.log 2>&1 \
                 || timeout 600 sudo apt-get install -f -y >> /tmp/install.log 2>&1 \
                 || { echo "ERROR установки .deb:"; tail -30 /tmp/install.log; }
             fi
@@ -191,20 +197,20 @@ jobs:
             fi
 
             DB_DIR=$(mktemp -d); DATA_DIR=$(mktemp -d)
-            DATA_ARG=""
+            DATA_ARG=()
             if ! timeout 300 "$IBCMD" infobase create --db-path="$DB_DIR" >/dev/null 2>&1; then
-              DATA_ARG="--data=$DATA_DIR"
-              timeout 300 "$IBCMD" infobase create $DATA_ARG --db-path="$DB_DIR" >/dev/null 2>&1 || true
+              DATA_ARG=("--data=$DATA_DIR")
+              timeout 300 "$IBCMD" infobase create "${DATA_ARG[@]}" --db-path="$DB_DIR" >/dev/null 2>&1 || true
             fi
-            timeout 300 "$IBCMD" infobase config import $DATA_ARG --db-path="$DB_DIR" "$REPO_DIR/src" 2>&1 | tail -5 || true
-            timeout 300 "$IBCMD" infobase config apply $DATA_ARG --db-path="$DB_DIR" --force 2>&1 | tail -5 || true
+            timeout 300 "$IBCMD" infobase config import "${DATA_ARG[@]}" --db-path="$DB_DIR" "$REPO_DIR/src" 2>&1 | tail -5 || true
+            timeout 300 "$IBCMD" infobase config apply "${DATA_ARG[@]}" --db-path="$DB_DIR" --force 2>&1 | tail -5 || true
 
             PORT=8314
             "$IBSRV" --db-path="$DB_DIR" --data="$DATA_DIR" \
               --port=$PORT --config="$REPO_DIR/src/publication.yaml" \
               > /tmp/ibsrv.log 2>&1 &
             IBSRV_PID=$!
-            for i in $(seq 1 30); do
+            for _ in {1..30}; do
               curl -s "http://127.0.0.1:$PORT/" >/dev/null 2>&1 && break
               sleep 2
             done

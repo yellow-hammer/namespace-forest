@@ -71,7 +71,7 @@ jobs:
               --output-file /tmp/edt-versions.json
             # Версии вида 2026.1.x: берём все, старшие первыми
             CANDIDATES=$(jq -r '[.. | strings | select(test("^[0-9]{4}[.][0-9]"))] | unique | .[]' /tmp/edt-versions.json | sort -rV)
-            echo "Доступно релизов EDT: $(echo $CANDIDATES | wc -w)"
+            echo "Доступно релизов EDT: $(wc -w <<< "$CANDIDATES")"
             if [ -z "$CANDIDATES" ]; then
               echo "::error::В списке релизов нет версий EDT"
               exit 1
@@ -80,7 +80,7 @@ jobs:
 
           # Каталог схем называется по линейке EDT: 2026.1.3 хранится как 2026.1.
           # Линейку собираем из старшего релиза, если в реестре записан другой.
-          TODO=""
+          TODO=()
           SEEN=""
           for VERSION in $CANDIDATES; do
             SHORT=$(echo "$VERSION" | cut -d. -f1,2)
@@ -89,15 +89,14 @@ jobs:
             if [ "$REDUMP" != "true" ] && [ "$(jq -r --arg v "$SHORT" '.[$v] // ""' schemas/edt/processed-versions.json)" = "$VERSION" ]; then
               continue
             fi
-            TODO="$TODO $VERSION"
-            if [ "$(echo $TODO | wc -w)" -ge "$BATCH_SIZE" ]; then break; fi
+            TODO+=("$VERSION")
+            if [ "${#TODO[@]}" -ge "$BATCH_SIZE" ]; then break; fi
           done
-          TODO=$(echo $TODO)
 
-          echo "К обработке: ${TODO:-нечего}"
-          LIST=$(printf '%s\n' $TODO | jq -R . | jq -s -c .)
+          echo "К обработке: ${TODO[*]:-нечего}"
+          LIST=$(jq -cn '$ARGS.positional' --args "${TODO[@]}")
           echo "list=$LIST" >> "$GITHUB_OUTPUT"
-          echo "count=$(echo $TODO | wc -w)" >> "$GITHUB_OUTPUT"
+          echo "count=${#TODO[@]}" >> "$GITHUB_OUTPUT"
 
   build:
     needs: versions
@@ -123,7 +122,7 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '21'
+          java-version: '25'
 
       - name: Установить OneScript
         uses: otymko/setup-onescript@v1.5.1
@@ -157,7 +156,7 @@ jobs:
           echo "short=$SHORT" >> "$GITHUB_OUTPUT"
           DISTR_DIR=$(mktemp -d); chmod 777 "$DISTR_DIR"
 
-          ESCAPED_VERSION=$(echo "$VERSION" | sed 's/[.]/\\./g')
+          ESCAPED_VERSION=${VERSION//./\\.}
           # Названия дистрибутивов у разных выпусков отличаются, поэтому идём
           # от точного к общему: последний фильтр берёт любой Linux-дистрибутив
           DISTR_FILTERS=(
@@ -257,7 +256,7 @@ jobs:
           done
 
           echo "Собрано версий: ${DONE:-нет}"
-          echo "done=$(echo $DONE)" >> "$GITHUB_OUTPUT"
+          echo "done=${DONE# }" >> "$GITHUB_OUTPUT"
 
       - name: Закоммитить схемы
         if: steps.collect.outputs.done != ''
