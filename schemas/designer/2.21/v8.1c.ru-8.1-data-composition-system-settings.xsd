@@ -185,7 +185,7 @@
 	<xs:simpleType name="DataCompositionSortOutputType">
 		<xs:restriction base="xs:string">
 			<xs:enumeration value="Auto"/>
-			<xs:enumeration value="OutputPicture"/>
+			<xs:enumeration value="PictureOutput"/>
 			<xs:enumeration value="DontOutput"/>
 		</xs:restriction>
 	</xs:simpleType>
