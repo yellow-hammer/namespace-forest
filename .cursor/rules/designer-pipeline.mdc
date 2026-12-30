@@ -10,7 +10,7 @@ alwaysApply: false
 
 1. `yard releases list` — приложения `Технологическая платформа 8\.[35]$` с releases.1c.ru.
 2. `scripts/designer/select-versions.os` — версии не ниже `min_version` (8.3.17), не бета, без записи в реестре; по возрастанию, не больше `batch_size`. `only_version` — одна версия без этих проверок. `redump` — `select-processed.os`: старшая платформа каждого формата, все форматы за прогон.
-3. На версию: `yard releases get` (серверный DEB, иначе `setup-full*.run`) → установка → `ibcmd` создаёт файловую ИБ, `config import src/`, `config apply --force` → `ibsrv` с `src/publication.yaml` → `GET /hs/xsd/dump` → `json-to-files.os` раскладывает JSON по `*.xsd`.
+3. Сначала ищем точный тег `1c-nest/platform`. Если его нет, в форках или при `force_yard` устанавливаем платформу через `yard releases get` (серверный DEB, иначе `setup-full*.run`). В обоих случаях `scripts/designer/dump.sh` создаёт файловую ИБ через `ibcmd`, импортирует и применяет конфигурацию, запускает `ibsrv` с `src/publication.yaml` и получает JSON через `GET /hs/xsd/dump`. Скрипт `json-to-files.os` раскладывает JSON по `*.xsd`. При `check_only` проверяем результат без записи в репозиторий и реестр.
 4. Каталог `schemas/designer/<X>`, `<X>` — максимум `FormatVersion` из `…-xcf-enums.xsd`. XSD копируются поверх каталога: файлы пакетов, выпавших из выгрузки, остаются. Коммит и push после каждой версии, если схемы изменились.
 5. В конце `update-processed.os` пишет `schemas/designer/processed-versions.json` отдельным коммитом.
 
