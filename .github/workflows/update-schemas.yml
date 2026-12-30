@@ -13,6 +13,14 @@ on:
         description: 'Обработать только одну версию, например 8.3.17.2760'
         required: false
         default: ''
+      check_only:
+        description: 'Проверить выгрузку без записи схем, коммитов и push'
+        type: boolean
+        default: false
+      force_yard:
+        description: 'Скачать дистрибутив через yard даже при наличии образа'
+        type: boolean
+        default: false
       redump:
         description: 'Перевыгрузить уже обработанные форматы (по старшей версии платформы каждого)'
         required: false
@@ -35,6 +43,11 @@ jobs:
 
     permissions:
       contents: write
+      packages: read
+
+    env:
+      PLATFORM_IMAGE: ghcr.io/yellow-hammer/1c-nest/platform
+      CHECK_ONLY: ${{ inputs.check_only || false }}
 
     steps:
       - name: Checkout namespace-forest
@@ -48,13 +61,9 @@ jobs:
         with:
           version: stable
 
-      - name: Установить yard
-        run: |
-          opm install opm
-          opm install yard
-          YARD_OS=$(find "$HOME/.local/share/ovm" -path '*/yard/src/yard.os' 2>/dev/null | head -1)
-          if [ -z "$YARD_OS" ]; then echo "ERROR: yard.os не найден"; exit 1; fi
-          echo "YARD_OS=$YARD_OS" >> "$GITHUB_ENV"
+      - name: Установить yard для поиска релизов
+        if: ${{ !inputs.only_version && !inputs.redump }}
+        run: bash scripts/designer/setup-yard.sh
 
       - name: Получить список версий с releases.1c.ru
         if: ${{ !inputs.only_version && !inputs.redump }}
@@ -75,6 +84,10 @@ jobs:
           BATCH_SIZE: ${{ inputs.batch_size || '15' }}
         run: |
           if [ -n "$ONLY_VERSION" ]; then
+            if ! [[ $ONLY_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Укажите полный номер сборки платформы"
+              exit 1
+            fi
             echo "$ONLY_VERSION" > /tmp/new-versions.txt
           elif [ "$REDUMP" = "true" ]; then
             PROCESSED=schemas/designer/processed-versions.json \
@@ -97,8 +110,48 @@ jobs:
         if: steps.versions.outputs.count == '0'
         run: echo "Новых версий не найдено."
 
-      - name: Установить зависимости 1С:Предприятие
+      - name: Войти в GHCR
+        if: steps.versions.outputs.count != '0' && !inputs.force_yard && github.repository == 'yellow-hammer/namespace-forest'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Найти образы с точными номерами сборок
+        id: sources
         if: steps.versions.outputs.count != '0'
+        env:
+          VERSIONS: ${{ steps.versions.outputs.versions }}
+          USE_IMAGES: ${{ !inputs.force_yard && github.repository == 'yellow-hammer/namespace-forest' }}
+        run: |
+          images=()
+          archive=false
+          read -ra versions <<< "$VERSIONS"
+          for version in "${versions[@]}"; do
+            if [[ $USE_IMAGES == true ]]; then
+              if docker manifest inspect "$PLATFORM_IMAGE:$version" > /dev/null 2>"$RUNNER_TEMP/manifest.log"; then
+                images+=("$version")
+                echo "$version → $PLATFORM_IMAGE:$version"
+                continue
+              fi
+              if ! grep -qiE 'manifest unknown|no such manifest|manifest_unknown|: not found' "$RUNNER_TEMP/manifest.log"; then
+                cat "$RUNNER_TEMP/manifest.log" >&2
+                exit 1
+              fi
+            fi
+            archive=true
+            echo "$version → yard"
+          done
+          echo "images=${images[*]}" >> "$GITHUB_OUTPUT"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+
+      - name: Установить yard для загрузки дистрибутива
+        if: steps.sources.outputs.archive == 'true' && !env.YARD_OS
+        run: bash scripts/designer/setup-yard.sh
+
+      - name: Установить зависимости для дистрибутивов из архива
+        if: steps.sources.outputs.archive == 'true'
         working-directory: ${{ runner.temp }}
         run: |
           if ! curl -fsSL --retry 3 -m 60 --proto '=https' -o libenchant.deb \
@@ -119,8 +172,9 @@ jobs:
         if: steps.versions.outputs.count != '0'
         env:
           VERSIONS: ${{ steps.versions.outputs.versions }}
-          YARD_RELEASES_USER: ${{ secrets.ONEC_LOGIN }}
-          YARD_RELEASES_PWD: ${{ secrets.ONEC_PASSWORD }}
+          IMAGES: ${{ steps.sources.outputs.images }}
+          YARD_RELEASES_USER: ${{ steps.sources.outputs.archive == 'true' && secrets.ONEC_LOGIN || '' }}
+          YARD_RELEASES_PWD: ${{ steps.sources.outputs.archive == 'true' && secrets.ONEC_PASSWORD || '' }}
         run: |
           set +e
           fail() { echo "::error::$PLATFORM_VERSION: $1"; echo "$PLATFORM_VERSION" >> /tmp/failed-versions.txt; }
@@ -131,108 +185,94 @@ jobs:
 
           for PLATFORM_VERSION in $VERSIONS; do
             echo "===================== $PLATFORM_VERSION ====================="
-            OUTPUT_DIR=$(mktemp -d); chmod 777 "$OUTPUT_DIR"
-            DISTR_DIR=$(mktemp -d);  chmod 777 "$DISTR_DIR"
-
-            ESCAPED_VERSION=${PLATFORM_VERSION//./\\.}
-            # Фильтры yard - регулярные выражения, поэтому точка экранируется:
-            # без этого 8.3 совпадает с любым символом на месте точки.
-            APP_MAJOR=$(echo "$PLATFORM_VERSION" | cut -d. -f1,2 | sed 's/\./\\./g')
-            DISTR_FILTERS=(
-              "[CС]ервер.+\(64-bit\) для DEB-based Linux-систем$"
-              "Технологическая платформа.+\(64-bit\) для Linux$"
-            )
-            STEP_OK=0
-            for ATTEMPT in 1 2 3; do
-              for DF in "${DISTR_FILTERS[@]}"; do
-                timeout 900 oscript "$YARD_OS" releases get \
-                  --app-filter "Технологическая платформа $APP_MAJOR\$" \
-                  --version-filter "$ESCAPED_VERSION" \
-                  --distr-filter "$DF" \
-                  --path "$DISTR_DIR" --download-limit 1 --extract || true
-                if find "$DISTR_DIR" -type f \( -name 'setup-full*.run' -o -name '*.deb' \) | grep -q .; then
-                  STEP_OK=1; break
-                fi
-              done
-              [ "$STEP_OK" -eq 1 ] && break
-              echo "Попытка $ATTEMPT — дистрибутив не получен, пауза 20с…"; sleep 20
-            done
-            if [ "$STEP_OK" -ne 1 ]; then
-              fail "дистрибутив не скачан"
-              rm -rf "$OUTPUT_DIR" "$DISTR_DIR"; continue
-            fi
-
-            sudo rm -rf /opt/1cv8 /opt/1C 2>/dev/null || true
-
-            echo "Содержимое дистрибутива:"; find "$DISTR_DIR" -type f \( -name '*.run' -o -name '*.deb' \) | sed "s#$DISTR_DIR/##"
-            RUN_INSTALLER=$(find "$DISTR_DIR" -name 'setup-full*.run' | head -1)
-            if [ -n "$RUN_INSTALLER" ]; then
-              echo "Установка через .run: $(basename "$RUN_INSTALLER")"
-              chmod +x "$RUN_INSTALLER"
-              for COMPONENTS in server,client_full,v8_install_deps server,client_full; do
-                if timeout 900 xvfb-run -a sudo "$RUN_INSTALLER" --mode unattended \
-                  --enable-components "$COMPONENTS" > /tmp/install.log 2>&1; then
-                  break
-                fi
-                echo "Набор компонентов [$COMPONENTS] отклонён, пробую следующий…"
-              done
+            OUTPUT_DIR=$(mktemp -d)
+            JSON_OUT="$OUTPUT_DIR/schemas.json"
+            if [[ " $IMAGES " == *" $PLATFORM_VERSION "* ]]; then
+              # Внутри только исходники и временная ИБ. Сервис доступен по loopback.
+              image="$PLATFORM_IMAGE:$PLATFORM_VERSION"
+              docker run --rm --network none --user 999:999 --cap-drop=ALL --security-opt no-new-privileges \
+                -v "$REPO_DIR/src:/src:ro" -i "$image" bash -s -- /src "$PLATFORM_VERSION" \
+                < scripts/designer/dump.sh > "$JSON_OUT"
+              rc=$?
+              docker image rm "$image" >/dev/null
             else
-              mapfile -t DEBS < <(find "$DISTR_DIR" -name '*.deb' | sort)
-              if [ "${#DEBS[@]}" -eq 0 ]; then
-                fail "ни .run, ни .deb не найдены"
-                find "$DISTR_DIR" -type f | sed "s#$DISTR_DIR/##"
+              DISTR_DIR=$(mktemp -d)
+
+              ESCAPED_VERSION=${PLATFORM_VERSION//./\\.}
+              # Фильтры yard - регулярные выражения, поэтому точка экранируется:
+              # без этого 8.3 совпадает с любым символом на месте точки.
+              APP_MAJOR=$(echo "$PLATFORM_VERSION" | cut -d. -f1,2 | sed 's/\./\\./g')
+              DISTR_FILTERS=(
+                "[CС]ервер.+\(64-bit\) для DEB-based Linux-систем$"
+                "Технологическая платформа.+\(64-bit\) для Linux$"
+              )
+              STEP_OK=0
+              for ATTEMPT in 1 2 3; do
+                for DF in "${DISTR_FILTERS[@]}"; do
+                  timeout 900 oscript "$YARD_OS" releases get \
+                    --app-filter "Технологическая платформа $APP_MAJOR\$" \
+                    --version-filter "^$ESCAPED_VERSION\$" \
+                    --distr-filter "$DF" \
+                    --path "$DISTR_DIR" --download-limit 1 --extract > "$RUNNER_TEMP/yard.log" 2>&1 || true
+                  if find "$DISTR_DIR" -type f \( -name 'setup-full*.run' -o -name '*.deb' \) | grep -q .; then
+                    STEP_OK=1; break
+                  fi
+                done
+                [ "$STEP_OK" -eq 1 ] && break
+                echo "Попытка $ATTEMPT — дистрибутив не получен, пауза 20с…"; sleep 20
+              done
+              if [ "$STEP_OK" -ne 1 ]; then
+                fail "дистрибутив не скачан"
                 rm -rf "$OUTPUT_DIR" "$DISTR_DIR"; continue
               fi
-              echo "Установка через .deb (${#DEBS[@]} пакетов)"
-              timeout 600 sudo dpkg -i "${DEBS[@]}" > /tmp/install.log 2>&1 \
-                || timeout 600 sudo apt-get install -f -y >> /tmp/install.log 2>&1 \
-                || { echo "ERROR установки .deb:"; tail -30 /tmp/install.log; }
+
+              sudo rm -rf /opt/1cv8 /opt/1C 2>/dev/null || true
+
+              echo "Содержимое дистрибутива:"; find "$DISTR_DIR" -type f \( -name '*.run' -o -name '*.deb' \) | sed "s#$DISTR_DIR/##"
+              RUN_INSTALLER=$(find "$DISTR_DIR" -name 'setup-full*.run' | head -1)
+              if [ -n "$RUN_INSTALLER" ]; then
+                echo "Установка через .run: $(basename "$RUN_INSTALLER")"
+                chmod +x "$RUN_INSTALLER"
+                for COMPONENTS in server,client_full,v8_install_deps server,client_full; do
+                  if timeout 900 xvfb-run -a sudo "$RUN_INSTALLER" --mode unattended \
+                    --enable-components "$COMPONENTS" > /tmp/install.log 2>&1; then
+                    break
+                  fi
+                  echo "Набор компонентов [$COMPONENTS] отклонён, пробую следующий…"
+                done
+              else
+                mapfile -t DEBS < <(find "$DISTR_DIR" -name '*.deb' | sort)
+                if [ "${#DEBS[@]}" -eq 0 ]; then
+                  fail "ни .run, ни .deb не найдены"
+                  find "$DISTR_DIR" -type f | sed "s#$DISTR_DIR/##"
+                  rm -rf "$OUTPUT_DIR" "$DISTR_DIR"; continue
+                fi
+                echo "Установка через .deb (${#DEBS[@]} пакетов)"
+                timeout 600 sudo dpkg -i "${DEBS[@]}" > /tmp/install.log 2>&1 \
+                  || timeout 600 sudo apt-get install -f -y >> /tmp/install.log 2>&1 \
+                  || { echo "ERROR установки .deb:"; tail -30 /tmp/install.log; }
+              fi
+
+              IBCMD=$(find /opt/1cv8 /opt/1C -name 'ibcmd' -type f 2>/dev/null | sort -V | tail -1)
+              IBSRV=$(find /opt/1cv8 /opt/1C -name 'ibsrv' -type f 2>/dev/null | sort -V | tail -1)
+              if [ -z "$IBCMD" ] || [ -z "$IBSRV" ]; then
+                fail "ibcmd/ibsrv не найдены после установки"
+                rm -rf "$OUTPUT_DIR" "$DISTR_DIR"; continue
+              fi
+              IBCMD="$IBCMD" IBSRV="$IBSRV" bash scripts/designer/dump.sh "$REPO_DIR/src" "$PLATFORM_VERSION" > "$JSON_OUT"
+              rc=$?
+              rm -rf "$DISTR_DIR"
             fi
-
-            IBCMD=$(find /opt/1cv8 /opt/1C -name 'ibcmd' -type f 2>/dev/null | sort -V | tail -1)
-            IBSRV=$(find /opt/1cv8 /opt/1C -name 'ibsrv' -type f 2>/dev/null | sort -V | tail -1)
-            if [ -z "$IBCMD" ] || [ -z "$IBSRV" ]; then
-              fail "ibcmd/ibsrv не найдены после установки"
-              rm -rf "$OUTPUT_DIR" "$DISTR_DIR"; continue
+            if [ "$rc" != 0 ] || ! JSON_IN="$JSON_OUT" OUT_DIR="$OUTPUT_DIR" oscript scripts/designer/json-to-files.os; then
+              fail "не удалось выгрузить XSD"
+              rm -rf "$OUTPUT_DIR"; continue
             fi
-
-            DB_DIR=$(mktemp -d); DATA_DIR=$(mktemp -d)
-            DATA_ARG=()
-            if ! timeout 300 "$IBCMD" infobase create --db-path="$DB_DIR" >/dev/null 2>&1; then
-              DATA_ARG=("--data=$DATA_DIR")
-              timeout 300 "$IBCMD" infobase create "${DATA_ARG[@]}" --db-path="$DB_DIR" >/dev/null 2>&1 || true
-            fi
-            timeout 300 "$IBCMD" infobase config import "${DATA_ARG[@]}" --db-path="$DB_DIR" "$REPO_DIR/src" 2>&1 | tail -5 || true
-            timeout 300 "$IBCMD" infobase config apply "${DATA_ARG[@]}" --db-path="$DB_DIR" --force 2>&1 | tail -5 || true
-
-            PORT=8314
-            "$IBSRV" --db-path="$DB_DIR" --data="$DATA_DIR" \
-              --port=$PORT --config="$REPO_DIR/src/publication.yaml" \
-              > /tmp/ibsrv.log 2>&1 &
-            IBSRV_PID=$!
-            for _ in {1..30}; do
-              curl -s "http://127.0.0.1:$PORT/" >/dev/null 2>&1 && break
-              sleep 2
-            done
-
-            JSON_OUT="$OUTPUT_DIR/schemas.json"
-            HTTP_CODE=$(curl -s -m 120 --connect-timeout 10 -o "$JSON_OUT" -w '%{http_code}' \
-              "http://127.0.0.1:$PORT/hs/xsd/dump" || echo "000")
-            kill "$IBSRV_PID" 2>/dev/null || true
-            echo "HTTP /hs/xsd/dump: $HTTP_CODE ($(wc -c < "$JSON_OUT" 2>/dev/null || echo 0) байт)"
-            if [ "$HTTP_CODE" != "200" ]; then
-              fail "HTTP-сервис вернул $HTTP_CODE"
-              head -c 500 "$JSON_OUT" 2>/dev/null; echo; cat /tmp/ibsrv.log
-              rm -rf "$OUTPUT_DIR" "$DISTR_DIR" "$DB_DIR" "$DATA_DIR"; continue
-            fi
-
-            JSON_IN="$JSON_OUT" OUT_DIR="$OUTPUT_DIR" oscript scripts/designer/json-to-files.os
             rm -f "$JSON_OUT"
 
             XSD_COUNT=$(find "$OUTPUT_DIR" -name '*.xsd' | wc -l)
             if [ "$XSD_COUNT" -eq 0 ]; then
               fail "XSD не получены"
-              rm -rf "$OUTPUT_DIR" "$DISTR_DIR" "$DB_DIR" "$DATA_DIR"; continue
+              rm -rf "$OUTPUT_DIR"; continue
             fi
 
             ENUMS_XSD=$(find "$OUTPUT_DIR" -name '*xcf-enums.xsd' | head -1)
@@ -240,13 +280,26 @@ jobs:
               | grep -o '"[0-9.]*"' | tr -d '"' | sort -V | tail -1)
             if [ -z "$SCHEMA_VERSION" ]; then
               fail "FormatVersion не определён"
-              rm -rf "$OUTPUT_DIR" "$DISTR_DIR" "$DB_DIR" "$DATA_DIR"; continue
+              rm -rf "$OUTPUT_DIR"; continue
             fi
             SCHEMA_DIR="$REPO_DIR/schemas/designer/$SCHEMA_VERSION"
-            mkdir -p "$SCHEMA_DIR"
             echo "Платформа $PLATFORM_VERSION → формат $SCHEMA_VERSION, $XSD_COUNT схем"
-            cp "$OUTPUT_DIR"/*.xsd "$SCHEMA_DIR/"
-            rm -rf "$OUTPUT_DIR" "$DISTR_DIR" "$DB_DIR" "$DATA_DIR"
+            if [ "$CHECK_ONLY" = true ]; then
+              echo "Проверка без записи схем и реестра"
+              # Сравниваем два запуска независимо от порядка объявлений в XSD.
+              echo "SHA-256 отсортированных строк XSD"
+              LC_ALL=C sort "$OUTPUT_DIR"/*.xsd | sha256sum
+              if [ -d "$SCHEMA_DIR" ]; then
+                diff -qr "$SCHEMA_DIR" "$OUTPUT_DIR" || true
+              fi
+              rm -rf "$OUTPUT_DIR"; continue
+            fi
+            mkdir -p "$SCHEMA_DIR"
+            if ! cp "$OUTPUT_DIR"/*.xsd "$SCHEMA_DIR/"; then
+              fail "не удалось сохранить схемы"
+              rm -rf "$OUTPUT_DIR"; continue
+            fi
+            rm -rf "$OUTPUT_DIR"
 
             echo "$PLATFORM_VERSION $SCHEMA_VERSION" >> /tmp/processed-map.txt
 
@@ -263,6 +316,10 @@ jobs:
       - name: Обновить processed-versions.json и push
         if: always() && steps.versions.outputs.count != '0'
         run: |
+          if [ "$CHECK_ONLY" = true ]; then
+            test ! -s /tmp/failed-versions.txt
+            exit 0
+          fi
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
